@@ -75,7 +75,11 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
 
 
 async def _async_ensure_lovelace_resource(hass: HomeAssistant, url: str) -> None:
-    """Register url in the live Lovelace ResourceStorageCollection as a plain JS script."""
+    """Ensure url is registered exactly once, as a plain JS script, in Lovelace resources.
+
+    Best effort: add_extra_js_url already loads the scripts, so on failure or in YAML
+    mode (static, user-managed resources) the collection is left untouched.
+    """
     lovelace_data = None
     try:
         from homeassistant.components.lovelace import LOVELACE_DATA  # type: ignore[import]
@@ -85,42 +89,43 @@ async def _async_ensure_lovelace_resource(hass: HomeAssistant, url: str) -> None
     if lovelace_data is None:
         lovelace_data = hass.data.get("lovelace")
 
-    resources = getattr(lovelace_data, "resources", None) if lovelace_data else None
+    # Older HA versions store a plain dict instead of a LovelaceData object
+    if isinstance(lovelace_data, dict):
+        resources = lovelace_data.get("resources")
+    else:
+        resources = getattr(lovelace_data, "resources", None)
 
-    if resources is not None:
-        try:
-            existing: dict = getattr(resources, "data", {})
+    # YAML mode exposes a list, storage mode a dict keyed by item id
+    if resources is None or not isinstance(getattr(resources, "data", None), dict):
+        return
 
-            js_registered = False
-            for item_id, item in list(existing.items()):
-                if item.get("url") != url:
-                    continue
-                if item.get("type") == "js":
-                    js_registered = True
-                else:
-                    # Remove stale "module"-type entry — deferred loading causes
-                    # "erreur de configuration" on mobile when the card renders first.
-                    try:
-                        await resources.async_delete_item(item_id)
-                    except Exception as exc:
-                        _LOGGER.debug("IrriSynk JS: could not remove old module resource: %s", exc)
+    try:
+        # HA loads this collection lazily. Touching it before it is loaded duplicates
+        # our entry on every restart and, on older HA versions, overwrites the user's
+        # other resources on save.
+        if not getattr(resources, "loaded", True):
+            await resources.async_load()
+            resources.loaded = True
 
-            if not js_registered:
-                await resources.async_create_item({"res_type": "js", "url": url})
-                _LOGGER.info("IrriSynk: zone-order card JS registered as plain script")
-            return
-        except Exception as exc:
-            _LOGGER.warning("IrriSynk JS: resource collection update failed: %s", exc)
+        js_registered = False
+        for item_id, item in list(resources.data.items()):
+            if item.get("url") != url:
+                continue
+            if item.get("type") == "js" and not js_registered:
+                js_registered = True
+                continue
+            # Remove duplicates, and stale "module"-type entries — deferred loading
+            # causes "erreur de configuration" on mobile when the card renders first.
+            try:
+                await resources.async_delete_item(item_id)
+            except Exception as exc:
+                _LOGGER.debug("IrriSynk JS: could not remove stale resource: %s", exc)
 
-    # Fallback: write directly to the storage file (effective after next HA restart)
-    import uuid as _uuid
-    from homeassistant.helpers.storage import Store
-    store = Store(hass, 1, "lovelace_resources")
-    raw = await store.async_load() or {}
-    items: list[dict] = [i for i in raw.get("items", []) if i.get("url") != url]
-    items.append({"id": str(_uuid.uuid4()), "type": "js", "url": url})
-    await store.async_save({**raw, "items": items})
-    _LOGGER.info("IrriSynk: zone-order card JS written to lovelace_resources storage")
+        if not js_registered:
+            await resources.async_create_item({"res_type": "js", "url": url})
+            _LOGGER.info("IrriSynk: %s registered as plain script", url)
+    except Exception as exc:
+        _LOGGER.warning("IrriSynk JS: resource collection update failed: %s", exc)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
